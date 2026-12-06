@@ -685,6 +685,41 @@ Two corrections to what this entry said before, both verified at
   be the same error as reading `formationRate` without the health ratio: a true
   number answering a question nobody asked.
 
+  **Measured 2026-11-24: the window opened and nothing used it.** A read-only
+  scan of every block from 33609 (2026-10-20) to 54043 found 20,435
+  proof-of-stake blocks, one per height, with 0 RPC errors. The oldest kernel
+  was **27.02 days** old (block 49778, kernel coin from 34322, hand-checked
+  against raw RPC). The median was 1.4 days and p99 10 days; none was over 60
+  days. The nine staking wallets (8 fleet stakers, devnet2) held no stakeable
+  output older than 14.8 days that day.
+
+  A staking coin wins and is replaced long before 60 days, so continuous
+  staking never builds an over-cap kernel on this devnet, however old the chain
+  gets. Only a coin kept out of staking that long can: the seed's non-staking
+  wallet holds 22,312 of them. The range above is complete. Blocks 0 and 1
+  carry Dash's 2014 genesis time, but block 1's only output is an unspendable
+  `OP_RETURN`, so the first spendable coin is block 2 (2026-08-23). The first
+  block that could carry an over-cap kernel is therefore after 2026-10-22, not
+  2026-10-20. Upper bound and lift at `5f6c4152`: `chainparams.cpp:758-759`.
+  Age arithmetic: `pos/kernel.cpp:246-252`.
+
+  **Observed 2026-12-06 by staking a deliberately aged coin**
+  (`stake-age-cap-lifted-aged-kernel-2026-12-06`, closed at 60744). Block 60727's
+  kernel was 102.9 days old: 344,234.37 DFCN from block 1886, against the 5,184,000 s
+  bound. The block was ChainLocked, and the census at 60730 put all 139 fleet daemons
+  and 9 of 9 seed-machine nodes on a chain holding it.
+
+  - **Set-up.** The coin was kept out of staking until then. A temporary wallet on
+    devnet2 received one key of the seed's wallet, and every other output of that key
+    was locked.
+  - **Locks are the lever.** A locked output is never offered for staking or combining,
+    because every path goes through `AvailableCoins`, which skips locked coins
+    (`wallet.cpp:3094` at `c43a6e82`). The wallet's reported weight matched the open set
+    exactly. The same fact is usually a gap -- a coin cannot be protected from
+    spending and still stake -- and here it was the tool.
+  - **What it showed.** The rule works on both sides: block validation accepted the
+    over-cap kernel, and the wallet's coin selection offered it (`pos/stake.cpp:137`).
+
 - **A Sentinel epoch is decided by one announcement at its start, so an outage
   placed inside an epoch measures nothing.** A masternode announces its own
   liveness **once per epoch** (`net_processing.cpp:5802-5809`, guarded by
