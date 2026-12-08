@@ -112,6 +112,58 @@ describe('a transport failure', () => {
 });
 
 /**
+ * A wallet call addressed to one wallet.
+ *
+ * With two wallets loaded the node refuses an unaddressed wallet call ("Wallet
+ * file not specified"), which is how the seed's self-report went unread for
+ * about 62 hours from 2026-12-04. The node reads the wallet from the request
+ * path, URL-decoded, so the path is the whole of the fix at this layer.
+ */
+describe('a call addressed to one wallet', () => {
+  const ok = (result: unknown) => ({ data: { result, error: null } });
+
+  it('posts to /wallet/<name>, the name URL-encoded, and the default wallet as the empty name', async () => {
+    state.post.mockResolvedValue(ok([]));
+    const rpc = new RpcService();
+    await rpc.callWallet('devnet2', 'listunspent', [0, 9_999_999]);
+    await rpc.callWallet('is run/7', 'getaddressinfo', ['Paddr']);
+    await rpc.callWallet('', 'listunspent');
+
+    expect(state.post.mock.calls.map((c) => c[0])).toEqual([
+      'wallet/devnet2',
+      'wallet/is%20run%2F7',
+      'wallet/',
+    ]);
+    expect(state.post.mock.calls[0]?.[1]).toMatchObject({ method: 'listunspent', params: [0, 9_999_999] });
+  });
+
+  it('leaves every other call on the root path', async () => {
+    // The negative control: the path is threaded through doCall, and a default
+    // there that leaked a wallet into node calls would address the wrong thing.
+    state.post.mockResolvedValue(ok(1));
+    const rpc = new RpcService();
+    await rpc.call('uptime');
+    expect(state.post.mock.calls[0]?.[0]).toBe('');
+  });
+
+  it('retries a transport failure on the same wallet path', async () => {
+    const hangUp = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+    state.post.mockRejectedValueOnce(hangUp).mockResolvedValueOnce(ok([]));
+    const rpc = new RpcService();
+    await expect(rpc.callWallet('devnet', 'listunspent')).resolves.toEqual([]);
+    expect(state.post.mock.calls.map((c) => c[0])).toEqual(['wallet/devnet', 'wallet/devnet']);
+  });
+
+  it('is never served from the cache, so two wallets cannot share one answer', async () => {
+    state.post.mockResolvedValueOnce(ok(['a'])).mockResolvedValueOnce(ok(['b']));
+    const rpc = new RpcService();
+    await expect(rpc.callWallet('one', 'getpeerinfo')).resolves.toEqual(['a']);
+    await expect(rpc.callWallet('two', 'getpeerinfo')).resolves.toEqual(['b']);
+    expect(state.post).toHaveBeenCalledTimes(2);
+  });
+});
+
+/**
  * The response cache is bounded.
  *
  * A key carries the call's parameters, and the quorum collector asks

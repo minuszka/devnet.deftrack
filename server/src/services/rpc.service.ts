@@ -160,6 +160,21 @@ export class RpcService {
   }
 
   /**
+   * A wallet RPC addressed to one named wallet, through `/wallet/<name>`.
+   *
+   * With more than one wallet loaded the node refuses an unaddressed wallet
+   * call ("Wallet file not specified", `GetWalletForJSONRPCRequest`), and with
+   * exactly one it serves that one either way -- so a caller that may meet a
+   * second wallet addresses every call. The name is URL-decoded by the node
+   * (`WALLET_ENDPOINT_BASE`, src/wallet/rpcwallet.cpp:52,90-98), and the
+   * unnamed default wallet is the empty name. Never cached: the cache key does
+   * not carry the wallet, and two wallets answering one key would be merged.
+   */
+  callWallet<T>(wallet: string, method: string, params: unknown[] = [], options: CallOptions = {}): Promise<T> {
+    return this.doCallWithRetry<T>(method, params, options, `wallet/${encodeURIComponent(wallet)}`);
+  }
+
+  /**
    * Store a response and keep the cache bounded: every entry past its own TTL
    * goes now, and if distinct live keys still exceed MAX_CACHE_ENTRIES, the
    * oldest stored go first -- a Map iterates in insertion order, and a key
@@ -187,14 +202,19 @@ export class RpcService {
    * error the node actually answered with -- an RPC error object or any HTTP
    * status -- is a real answer and is never retried.
    */
-  private async doCallWithRetry<T>(method: string, params: unknown[], options: CallOptions): Promise<T> {
+  private async doCallWithRetry<T>(
+    method: string,
+    params: unknown[],
+    options: CallOptions,
+    path = ''
+  ): Promise<T> {
     try {
-      return await this.doCall<T>(method, params, options, true);
+      return await this.doCall<T>(method, params, options, true, path);
     } catch (error: unknown) {
       const transient = error instanceof Error && TRANSPORT_ERROR.test(error.message);
       if (!transient) throw error;
       await new Promise((resolve) => setTimeout(resolve, 250));
-      return this.doCall<T>(method, params, options, false);
+      return this.doCall<T>(method, params, options, false, path);
     }
   }
 
@@ -205,12 +225,18 @@ export class RpcService {
    * succeeded still left an error line behind -- a failure that never reached
    * any caller, filed where the real ones are.
    */
-  private async doCall<T>(method: string, params: unknown[], options: CallOptions, willRetry = false): Promise<T> {
+  private async doCall<T>(
+    method: string,
+    params: unknown[],
+    options: CallOptions,
+    willRetry = false,
+    path = ''
+  ): Promise<T> {
     const id = ++this.requestId;
     const startedAt = performance.now();
     let failed = true;
     try {
-      const response = await this.client.post('', { jsonrpc: '1.0', id, method, params });
+      const response = await this.client.post(path, { jsonrpc: '1.0', id, method, params });
       const data = response.data;
 
       if (data?.error) {
