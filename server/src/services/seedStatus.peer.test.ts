@@ -13,8 +13,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
  */
 const state = vi.hoisted(() => ({
   call: vi.fn(),
+  callWallet: vi.fn(),
   getBlockCount: vi.fn(),
   peerCall: vi.fn(),
+  peerCallWallet: vi.fn(),
   peerCtorArgs: vi.fn(),
   logs: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
   hostUpdateOne: vi.fn(),
@@ -33,9 +35,10 @@ vi.mock('../config.js', () => ({
 }));
 vi.mock('../utils/logger.js', () => ({ logger: state.logs }));
 vi.mock('./rpc.service.js', () => ({
-  rpc: { call: state.call, getBlockCount: state.getBlockCount },
+  rpc: { call: state.call, callWallet: state.callWallet, getBlockCount: state.getBlockCount },
   RpcService: class {
     call = state.peerCall;
+    callWallet = state.peerCallWallet;
     constructor(...args: unknown[]) {
       state.peerCtorArgs(...args);
     }
@@ -74,12 +77,57 @@ const peerOutput = { amount: 10_000_000, scriptPubKey: PEER_SCRIPT, address: 'Pp
 
 const PEER_CONFIG = { host: '127.0.0.1', port: 19_800, user: 'u', pass: 'p', timeoutMs: 1000 };
 
+type Wallets = Record<string, readonly unknown[] | Error>;
+
+/**
+ * One daemon's loaded wallets: each name maps to its unspent outputs, or to the
+ * error its `listunspent` throws. `listwallets` answers with the names in
+ * order, and `getpeerinfo` (the seed only) with no peers. `lookups` answers
+ * `getaddressinfo` per wallet and address.
+ */
+function daemon(
+  call: ReturnType<typeof vi.fn>,
+  callWallet: ReturnType<typeof vi.fn>,
+  wallets: Wallets | Error,
+  lookups: Record<string, Record<string, string>> = {}
+): void {
+  call.mockImplementation(async (method: string) => {
+    if (method === 'listwallets') {
+      if (wallets instanceof Error) throw wallets;
+      return Object.keys(wallets);
+    }
+    if (method === 'getpeerinfo') return [];
+    throw new Error(`unaddressed wallet call ${method}`);
+  });
+  callWallet.mockImplementation(async (wallet: string, method: string, params: unknown[]) => {
+    const held = wallets instanceof Error ? undefined : wallets[wallet];
+    if (held === undefined) throw new Error(`no wallet ${wallet}`);
+    if (method === 'listunspent') {
+      if (held instanceof Error) throw held;
+      return held;
+    }
+    if (method === 'getaddressinfo') {
+      const pubkey = lookups[wallet]?.[params[0] as string];
+      if (!pubkey) throw new Error('Invalid or non-wallet transaction id');
+      return { pubkey };
+    }
+    throw new Error(`unexpected wallet call ${method}`);
+  });
+}
+
+const seed = (wallets: Wallets | Error, lookups?: Record<string, Record<string, string>>) =>
+  daemon(state.call, state.callWallet, wallets, lookups);
+const peer = (wallets: Wallets | Error, lookups?: Record<string, Record<string, string>>) =>
+  daemon(state.peerCall, state.peerCallWallet, wallets, lookups);
+
 beforeEach(() => {
   for (const fn of Object.values(state.logs)) fn.mockReset();
   for (const fn of [
     state.call,
+    state.callWallet,
     state.getBlockCount,
     state.peerCall,
+    state.peerCallWallet,
     state.peerCtorArgs,
     state.hostUpdateOne,
     state.observationBulkWrite,
@@ -90,15 +138,13 @@ beforeEach(() => {
   state.getBlockCount.mockResolvedValue(9985);
   state.hostUpdateOne.mockResolvedValue({});
   state.observationBulkWrite.mockResolvedValue({});
-  state.call.mockImplementation(async (method: string) =>
-    method === 'getpeerinfo' ? [] : [seedOutput]
-  );
+  seed({ devnet: [seedOutput] });
 });
 
 describe('a second staking daemon on the same machine', () => {
   it('folds its payout scripts into the seed host rather than a host of its own', async () => {
     state.peerRpc = PEER_CONFIG;
-    state.peerCall.mockResolvedValue([peerOutput]);
+    peer({ devnet2: [peerOutput] });
 
     await new SeedStatusService().tick();
 
@@ -114,12 +160,14 @@ describe('a second staking daemon on the same machine', () => {
 
   it('is read through its own endpoint, with its own metric names', async () => {
     state.peerRpc = PEER_CONFIG;
-    state.peerCall.mockResolvedValue([]);
+    peer({ devnet2: [] });
 
     await new SeedStatusService().tick();
 
     expect(state.peerCtorArgs).toHaveBeenCalledWith(PEER_CONFIG, 'peer:');
-    expect(state.peerCall).toHaveBeenCalledWith('listunspent', [0, 9_999_999]);
+    expect(state.peerCallWallet).toHaveBeenCalledWith('devnet2', 'listunspent', [0, 9_999_999]);
+    // Through the peer's client, never the seed's.
+    expect(state.callWallet).not.toHaveBeenCalledWith('devnet2', expect.anything(), expect.anything());
   });
 
   it('leaves the payout scripts alone when the peer does not answer', async () => {
@@ -128,7 +176,7 @@ describe('a second staking daemon on the same machine', () => {
     // payout list short by a producer, and the measurement would read that
     // producer's blocks as unattributed for as long as the row stood.
     state.peerRpc = PEER_CONFIG;
-    state.peerCall.mockRejectedValue(new Error('socket hang up'));
+    peer(new Error('socket hang up'));
 
     await new SeedStatusService().tick();
 
@@ -137,7 +185,7 @@ describe('a second staking daemon on the same machine', () => {
     // Everything that was read is still written, and the failure is stated.
     expect(set.height).toBe(9985);
     expect(set.peers).toBe(0);
-    expect(state.logs.warn).toHaveBeenCalledWith(expect.stringContaining('peer daemon did not answer'));
+    expect(state.logs.warn).toHaveBeenCalledWith(expect.stringContaining('peer daemon wallets not fully read'));
   });
 
   it('still records what it did see when the peer is down', async () => {
@@ -145,7 +193,7 @@ describe('a second staking daemon on the same machine', () => {
     // really held that script at that height, and a missing one is a gap rather
     // than a wrong answer.
     state.peerRpc = PEER_CONFIG;
-    state.peerCall.mockRejectedValue(new Error('socket hang up'));
+    peer(new Error('socket hang up'));
 
     await new SeedStatusService().tick();
 
@@ -163,6 +211,7 @@ describe('a deployment with no second daemon', () => {
 
     expect(state.peerCtorArgs).not.toHaveBeenCalled();
     expect(state.peerCall).not.toHaveBeenCalled();
+    expect(state.peerCallWallet).not.toHaveBeenCalled();
     expect(written().stakeScripts).toEqual([SEED_SCRIPT]);
   });
 
@@ -173,5 +222,106 @@ describe('a deployment with no second daemon', () => {
 
     expect(state.peerCtorArgs).not.toHaveBeenCalled();
     expect(written().stakeScripts).toEqual([SEED_SCRIPT]);
+  });
+});
+
+/**
+ * More than one wallet loaded on a daemon.
+ *
+ * The minter stakes from every loaded wallet, and the node refuses an
+ * unaddressed wallet call as soon as there are two -- "Wallet file not
+ * specified". From 2026-12-04 to 2026-12-07 the InstantSend runs kept a wallet
+ * of their own loaded beside each daemon's, and both reads failed on every
+ * pass for about 62 hours, 355 refusals in the explorer's journal. The current
+ * view stood still the whole time; a key that started staking in that window
+ * would have left its blocks unattributed.
+ */
+describe('more than one wallet loaded on a daemon', () => {
+  const IS_SCRIPT = `21${'c'.repeat(66)}ac`;
+  const PEER_IS_SCRIPT = `21${'d'.repeat(66)}ac`;
+  const isOutput = { amount: 10_500_000, scriptPubKey: IS_SCRIPT, address: 'Pis' };
+
+  it('reads every loaded wallet through its own endpoint and folds them into one list', async () => {
+    seed({ devnet: [seedOutput], 'is-run': [isOutput] });
+
+    await new SeedStatusService().tick();
+
+    expect(state.callWallet).toHaveBeenCalledWith('devnet', 'listunspent', [0, 9_999_999]);
+    expect(state.callWallet).toHaveBeenCalledWith('is-run', 'listunspent', [0, 9_999_999]);
+    // Never the unaddressed call the node refuses with two wallets loaded.
+    expect(state.call).not.toHaveBeenCalledWith('listunspent', expect.anything());
+    expect(written().stakeScripts).toEqual([SEED_SCRIPT, IS_SCRIPT].sort());
+    expect(sightings().map((s) => s.script).sort()).toEqual([SEED_SCRIPT, IS_SCRIPT].sort());
+  });
+
+  it('does the same for the peer daemon, under the seed host', async () => {
+    state.peerRpc = PEER_CONFIG;
+    peer({
+      devnet2: [peerOutput],
+      'is-run': [{ amount: 10_500_000, scriptPubKey: PEER_IS_SCRIPT, address: 'Ppis' }],
+    });
+
+    await new SeedStatusService().tick();
+
+    expect(written().stakeScripts).toEqual([SEED_SCRIPT, PEER_SCRIPT, PEER_IS_SCRIPT].sort());
+    expect(state.logs.warn).not.toHaveBeenCalled();
+  });
+
+  it('asks the wallet that holds an output for its key', async () => {
+    // getaddressinfo is a wallet call too: unaddressed it is refused the same
+    // way, and addressed to the wrong wallet it does not know the key.
+    const pubkey = `03${'e'.repeat(64)}`;
+    seed(
+      { devnet: [seedOutput], 'is-run': [{ amount: 10_500_000, scriptPubKey: '76a914ab88ac', address: 'Pkeyed' }] },
+      { 'is-run': { Pkeyed: pubkey } }
+    );
+
+    await new SeedStatusService().tick();
+
+    expect(state.callWallet).toHaveBeenCalledWith('is-run', 'getaddressinfo', ['Pkeyed']);
+    expect(state.callWallet).not.toHaveBeenCalledWith('devnet', 'getaddressinfo', expect.anything());
+    expect(written().stakeScripts).toEqual([SEED_SCRIPT, `21${pubkey}ac`].sort());
+  });
+
+  it('shares one lookup budget between a daemon\'s wallets', async () => {
+    // Loading a second wallet must not double the RPC calls one pass may make.
+    const keyed = (prefix: string) =>
+      Array.from({ length: 40 }, (_, i) => ({ amount: 10_500_000, scriptPubKey: '76a914ab88ac', address: `${prefix}${i}` }));
+    seed({ devnet: keyed('Pa'), 'is-run': keyed('Pb') });
+
+    await new SeedStatusService().tick();
+
+    const lookups = state.callWallet.mock.calls.filter((c) => c[1] === 'getaddressinfo');
+    expect(lookups).toHaveLength(60);
+  });
+
+  it('leaves the list alone when one of the wallets does not answer, and keeps what it did see', async () => {
+    seed({ devnet: [seedOutput], 'is-run': new Error('socket hang up') });
+
+    await new SeedStatusService().tick();
+
+    expect(written()).not.toHaveProperty('stakeScripts');
+    expect(sightings()).toEqual([{ host: 'seed', script: SEED_SCRIPT }]);
+  });
+
+  it('treats no loaded wallet as not read, not as a daemon with no keys', async () => {
+    // Its recent blocks still paid the keys it staked with, and the live window
+    // attributes from this list: emptying it would orphan them.
+    seed({});
+
+    await new SeedStatusService().tick();
+
+    expect(state.callWallet).not.toHaveBeenCalled();
+    expect(written()).not.toHaveProperty('stakeScripts');
+    expect(written().peers).toBe(0);
+  });
+
+  it('treats a wallet list that did not answer as not read', async () => {
+    seed(new Error('Work queue depth exceeded'));
+
+    await new SeedStatusService().tick();
+
+    expect(written()).not.toHaveProperty('stakeScripts');
+    expect(state.logs.info).toHaveBeenCalledWith(expect.stringContaining('wallets not fully read'));
   });
 });
