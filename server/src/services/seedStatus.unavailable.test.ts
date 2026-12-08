@@ -9,6 +9,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
  */
 const state = vi.hoisted(() => ({
   call: vi.fn(),
+  callWallet: vi.fn(),
   getBlockCount: vi.fn(),
   logs: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
   hostUpdateOne: vi.fn(),
@@ -20,7 +21,7 @@ vi.mock('../config.js', () => ({
 }));
 vi.mock('../utils/logger.js', () => ({ logger: state.logs }));
 vi.mock('./rpc.service.js', () => ({
-  rpc: { call: state.call, getBlockCount: state.getBlockCount },
+  rpc: { call: state.call, callWallet: state.callWallet, getBlockCount: state.getBlockCount },
 }));
 vi.mock('../models/HostStatus.js', () => ({
   HostStatus: { updateOne: state.hostUpdateOne },
@@ -51,6 +52,7 @@ beforeEach(() => {
   for (const fn of Object.values(state.logs)) fn.mockReset();
   for (const fn of [
     state.call,
+    state.callWallet,
     state.getBlockCount,
     state.hostUpdateOne,
     state.observationBulkWrite,
@@ -60,13 +62,25 @@ beforeEach(() => {
   state.getBlockCount.mockResolvedValue(8030);
   state.hostUpdateOne.mockResolvedValue({});
   state.observationBulkWrite.mockResolvedValue({});
+  // The seed's one wallet, read through its own endpoint.
+  state.callWallet.mockImplementation(async (_wallet: string, method: string) =>
+    method === 'listunspent' ? [stakeable] : null
+  );
 });
+
+/** Node calls: one wallet loaded, and `peers` for getpeerinfo (a function may throw). */
+function node(peers: () => unknown) {
+  state.call.mockImplementation(async (method: string) => {
+    if (method === 'listwallets') return ['devnet'];
+    if (method === 'getpeerinfo') return peers();
+    throw new Error(`unexpected call ${method}`);
+  });
+}
 
 describe('a seed report where a call failed', () => {
   it('leaves the peer fields out rather than writing zero', async () => {
-    state.call.mockImplementation(async (method: string) => {
-      if (method === 'getpeerinfo') throw new Error('Work queue depth exceeded');
-      return [stakeable];
+    node(() => {
+      throw new Error('Work queue depth exceeded');
     });
 
     await new SeedStatusService().tick();
@@ -80,10 +94,8 @@ describe('a seed report where a call failed', () => {
   });
 
   it('leaves the payout scripts out when listunspent failed', async () => {
-    state.call.mockImplementation(async (method: string) => {
-      if (method === 'listunspent') throw new Error('socket hang up');
-      return [{ inbound: true, verified_proregtx_hash: 'x', pingtime: 0.01 }];
-    });
+    node(() => [{ inbound: true, verified_proregtx_hash: 'x', pingtime: 0.01 }]);
+    state.callWallet.mockRejectedValue(new Error('socket hang up'));
 
     await new SeedStatusService().tick();
 
@@ -94,7 +106,7 @@ describe('a seed report where a call failed', () => {
 
   it('leaves the height out when the node could not give one', async () => {
     state.getBlockCount.mockRejectedValue(new Error('timeout'));
-    state.call.mockResolvedValue([]);
+    node(() => []);
 
     await new SeedStatusService().tick();
 
@@ -106,9 +118,7 @@ describe('a seed report where every call answered', () => {
   it('writes a genuine zero when the seed really has no peers', async () => {
     // The positive control, and the distinction the whole change rests on: an
     // empty answer is still an answer and must be recorded as one.
-    state.call.mockImplementation(async (method: string) =>
-      method === 'getpeerinfo' ? [] : [stakeable]
-    );
+    node(() => []);
 
     await new SeedStatusService().tick();
 

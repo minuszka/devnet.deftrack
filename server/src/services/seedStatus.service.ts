@@ -70,11 +70,18 @@ export class SeedStatusService {
    * Pulled out of `report` so the second daemon is read by the same rules as
    * the first -- the stakeable-range filter and the pay-to-pubkey shortcut
    * included. A second copy of this arithmetic would be a second place for the
-   * two to drift apart.
+   * two to drift apart. `getaddressinfo` is a wallet call, so it goes to the
+   * wallet the output came from; `budget` is shared by all of one daemon's
+   * wallets, so loading a second wallet does not double the lookups a pass may
+   * make.
    */
-  private async payoutScripts(node: RpcService, unspent: readonly Unspent[]): Promise<Set<string>> {
+  private async payoutScripts(
+    node: RpcService,
+    wallet: string,
+    unspent: readonly Unspent[],
+    budget: { lookups: number }
+  ): Promise<Set<string>> {
     const scripts = new Set<string>();
-    let lookups = 0;
 
     for (const u of unspent) {
       // Outside the stakeable range this output can never produce a block, so
@@ -89,15 +96,56 @@ export class SeedStatusService {
         continue;
       }
 
-      if (!u.address || lookups >= MAX_ADDRESS_LOOKUPS) continue;
-      lookups++;
+      if (!u.address || budget.lookups <= 0) continue;
+      budget.lookups--;
       const info = await node
-        .call<{ pubkey?: string }>('getaddressinfo', [u.address])
+        .callWallet<{ pubkey?: string }>(wallet, 'getaddressinfo', [u.address])
         .catch(() => null);
       const pubkey = info?.pubkey;
       if (pubkey && pubkey.length === 66) scripts.add(`21${pubkey.toLowerCase()}ac`);
     }
     return scripts;
+  }
+
+  /**
+   * Every payout script one daemon's loaded wallets can produce.
+   *
+   * The minter stakes from every loaded wallet, each under its own switch
+   * (`MultiwalletInitialize` in src/pos/multiwallet.cpp builds the list from
+   * `GetWallets()`, and the miner walks it in src/pos/minter.cpp) -- so a
+   * wallet loaded beside the daemon's own for a test is a second set of keys
+   * that can produce blocks on this machine. An unaddressed `listunspent`
+   * cannot see it, and does worse than miss it: with two wallets loaded the
+   * node refuses the call outright ("Wallet file not specified"). That is how
+   * both daemons here went unread from 2026-12-04 to 2026-12-07, 355 refusals
+   * over about 62 hours, while the InstantSend runs' wallets were loaded beside
+   * their own. So every wallet is named, and read through its own endpoint.
+   *
+   * `complete` is false when the wallet list or any one wallet did not answer.
+   * The scripts that were read still come back -- the append-only sightings
+   * take them -- but the current view is written only from a complete read.
+   * No wallet loaded is reported as not read rather than as empty: the daemon
+   * cannot stake right now, but its recent blocks still paid the keys it
+   * staked with, and the live window attributes from the current view.
+   */
+  private async walletScripts(node: RpcService): Promise<{ scripts: Set<string>; complete: boolean }> {
+    const scripts = new Set<string>();
+    const wallets = await node.call<string[]>('listwallets').catch(() => null);
+    if (wallets === null || wallets.length === 0) return { scripts, complete: false };
+
+    const budget = { lookups: MAX_ADDRESS_LOOKUPS };
+    let complete = true;
+    for (const wallet of wallets) {
+      const unspent = await node
+        .callWallet<Unspent[]>(wallet, 'listunspent', [0, 9_999_999])
+        .catch(() => null);
+      if (unspent === null) {
+        complete = false;
+        continue;
+      }
+      for (const script of await this.payoutScripts(node, wallet, unspent, budget)) scripts.add(script);
+    }
+    return { scripts, complete };
   }
 
   start(): void {
@@ -132,13 +180,13 @@ export class SeedStatusService {
     // verified masternodes and no payout scripts for a seed that is simply
     // busy -- and the measurement then reads its blocks as unattributed for as
     // long as the row stands.
-    const [unspent, peers, height] = await Promise.all([
-      rpc.call<Unspent[]>('listunspent', [0, 9_999_999]).catch(() => null),
+    const [own, peers, height] = await Promise.all([
+      this.walletScripts(rpc),
       rpc.call<PeerInfo[]>('getpeerinfo').catch(() => null),
       rpc.getBlockCount().catch(() => null),
     ]);
 
-    const scripts = await this.payoutScripts(rpc, unspent ?? []);
+    const scripts = own.scripts;
 
     // The second staking daemon on this machine, folded into the same host.
     //
@@ -153,12 +201,11 @@ export class SeedStatusService {
     const peer = this.peerRpc();
     let peerRead = true;
     if (peer) {
-      const peerUnspent = await peer.call<Unspent[]>('listunspent', [0, 9_999_999]).catch(() => null);
-      if (peerUnspent === null) {
+      const theirs = await this.walletScripts(peer);
+      for (const script of theirs.scripts) scripts.add(script);
+      if (!theirs.complete) {
         peerRead = false;
-        logger.warn('Seed self-report: peer daemon did not answer; payout scripts left as they were');
-      } else {
-        for (const script of await this.payoutScripts(peer, peerUnspent)) scripts.add(script);
+        logger.warn('Seed self-report: peer daemon wallets not fully read; payout scripts left as they were');
       }
     }
 
@@ -196,7 +243,7 @@ export class SeedStatusService {
     // append-only sightings below are not gated the same way: each one records
     // a script a host really did hold at that height, and a pass that saw
     // fewer of them leaves a gap rather than an error.
-    if (unspent !== null && peerRead) update.stakeScripts = [...scripts].sort();
+    if (own.complete && peerRead) update.stakeScripts = [...scripts].sort();
 
     await HostStatus.updateOne({ host: 'seed' }, { $set: update }, { upsert: true });
 
@@ -223,7 +270,7 @@ export class SeedStatusService {
 
     logger.info(
       `Seed self-report: ${peers === null ? 'peers unavailable' : `${peers.length} peers`}, ` +
-        `${unspent === null ? 'unspent unavailable' : `${scripts.size} payout script(s)`}`
+        `${own.complete ? `${scripts.size} payout script(s)` : 'wallets not fully read'}`
     );
   }
 }
